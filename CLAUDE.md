@@ -25,15 +25,21 @@ sme-check-app/
 ├── app.py                Streamlit entry point: page config, cached loaders, UI
 ├── scoring.py            Any-tick scoring; no Streamlit imports so pytest can import it
 ├── ordering.py           Sector-based question ordering (presentation only)
+├── api/                  FastAPI + SQLAlchemy API: database, models, schemas, scoring, main
+├── alembic/              Migrations for the API (env.py reads api.database.DATABASE_URL)
+├── alembic.ini           Alembic config; no sqlalchemy.url by design
 ├── data/
 │   ├── questions.yml     36 SME-friendly questions, each mapped to a CSF Subcategory
 │   ├── combined_priority.csv   Pinned snapshot of the pipeline output (do not hand-edit)
 │   └── PROVENANCE.md     Source commit of the CSV snapshot and how to refresh it
 ├── tests/                pytest tests for scoring.py and ordering.py
+├── tests_api/            API tests (in-memory SQLite) and migration tests
+├── docs/                 Sector-tag proposal; images/ holds README screenshots
 ├── .streamlit/config.toml  headless; gatherUsageStats = false
-├── .github/workflows/ci.yml  pytest + black --check on push to main and PRs
+├── .github/workflows/ci.yml  Two jobs on push to main and PRs: app tests + black; API tests
 ├── requirements.txt      Runtime deps (streamlit, pandas, pyyaml); future deps listed as comments
-├── requirements-dev.txt  Adds pytest and black
+├── requirements-api.txt  API deps (fastapi, uvicorn, sqlalchemy, alembic, pydantic)
+├── requirements-dev.txt  Adds pytest, httpx and black
 ├── LICENSE               MIT
 ├── README.md             Public-facing project overview + roadmap
 └── CLAUDE.md             This file
@@ -119,11 +125,15 @@ cd D:\Viraj\NCI\Practicum\sme-check-app
 # Environment (once)
 python -m venv .venv
 .venv\Scripts\activate
-pip install -r requirements-dev.txt
+pip install -r requirements-api.txt -r requirements-dev.txt
 
-# Run
+# Run the Streamlit app
 streamlit run app.py
 streamlit run app.py --server.headless true   # no auto-opened browser tab
+
+# Run the API (from the repo root). Migrate first: the API doesn't create tables.
+alembic upgrade head
+uvicorn api.main:app --reload                 # docs at http://127.0.0.1:8000/docs
 
 # Format
 black .
@@ -133,7 +143,15 @@ pytest
 pytest tests/test_scoring.py::test_any_tick_marks_subcategory_covered   # single test
 ```
 
-Opens at http://localhost:8501. For tests, keep logic in plain modules like `scoring.py` that don't call `st.*`. `app.py` runs Streamlit calls at import time (`st.set_page_config`), so importing it from pytest isn't clean. To smoke-test the UI headlessly, use `streamlit.testing.v1.AppTest.from_file("app.py")`.
+### API database and migrations
+
+- **Alembic owns the schema.** The API never calls `create_all`. On a fresh database, run `alembic upgrade head` before starting uvicorn, or requests fail with `no such table`. If uvicorn ever created the tables itself, Alembic would have no record of them and the next `upgrade head` would fail with "table already exists".
+- **The database URL comes from `DATABASE_URL`**, defaulting to `sqlite:///./sme_check.db` (gitignored). `alembic/env.py` imports it from `api.database`, so the app and its migrations always use the same database. `alembic.ini` has no `sqlalchemy.url`.
+- **Changing a model:** edit `api/models.py`, make sure the database is at head, then run `alembic revision --autogenerate -m "..."`. Review the generated file before upgrading. For example, autogenerate rendered `func.now()` as SQLite-only text in the first migration. Check that `downgrade()` reverses `upgrade()`.
+- **`render_as_batch` is on for SQLite**, because SQLite can't alter most columns in place.
+- **Tests:** `tests_api/conftest.py` points `DATABASE_URL` at a temp file and builds the tables from the models. `tests_api/test_migrations.py` runs the real migrations on a separate temp database and fails if they don't match the models. Forgetting a migration therefore fails CI.
+
+Streamlit opens at http://localhost:8501. For tests, keep logic in plain modules like `scoring.py` that don't call `st.*`. `app.py` runs Streamlit calls at import time (`st.set_page_config`), so importing it from pytest isn't clean. To smoke-test the UI headlessly, use `streamlit.testing.v1.AppTest.from_file("app.py")`.
 
 Remaining v0.5 dependencies (`weasyprint`, `jinja2`) are already listed as comments in `requirements.txt`. Uncomment them there instead of adding new lines. WeasyPrint on Windows also needs the GTK/Pango runtime installed.
 
