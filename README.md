@@ -75,13 +75,18 @@ No credit card, no server management. Streamlit Cloud auto-redeploys on every gi
 sme-check-app/
 ├── app.py                Streamlit entry point and UI
 ├── scoring.py            Any-tick, threat-weighted scoring
+├── ordering.py           Sector-based question ordering
+├── api/                  FastAPI + SQLAlchemy API (see "API" below)
+├── alembic/              Database migrations for the API
 ├── data/
-│   ├── questions.yml     20-question assessment (extend to ~40 for v0.5)
+│   ├── questions.yml     36-question assessment
 │   ├── combined_priority.csv   Priority scores from csf-sme-coverage (pinned snapshot)
 │   └── PROVENANCE.md     Source commit of the CSV snapshot
-├── tests/                pytest tests
+├── tests/                pytest tests for the app
+├── tests_api/            pytest tests for the API and migrations
 ├── requirements.txt      Runtime dependencies
-├── requirements-dev.txt  Adds pytest and black
+├── requirements-api.txt  API dependencies
+├── requirements-dev.txt  Adds pytest, httpx and black
 ├── LICENSE               MIT
 └── README.md             This file
 ```
@@ -99,6 +104,92 @@ Each question is mapped to its CSF Subcategory in [`data/questions.yml`](data/qu
 Coverage is scored per CSF Subcategory using any-tick semantics: a Subcategory counts as covered if any of its underlying questions is ticked. This means an SME with MFA on email but not on admin accounts will show `PR.AA-05` as covered. Real-world posture is more granular than this MVP can capture. Treat every covered Subcategory as "partially addressed" rather than "complete".
 
 The headline figure weights each Subcategory by its `combined_score` (Verizon 2026 DBIR threat weight × MTU/NCSC 2025 Irish adoption gap). Some Subcategories score 0 because the source data lacks one of those two figures, not because they don't matter. The plain Subcategory count is shown alongside for that reason.
+
+---
+
+## API
+
+A FastAPI + SQLAlchemy API that scores an assessment, saves it, and returns it later. It uses the same scoring code as the Streamlit app (`scoring.py` and the pinned `combined_priority.csv`), so the same answers always give the same score. The live Streamlit app doesn't use the API yet and still stores nothing.
+
+| Endpoint | What it does |
+|---|---|
+| `POST /assessments` | Validates the answers, scores them, and saves the assessment and its answers in one transaction. Returns **201**. Unknown question IDs or empty answers return **422**. |
+| `GET /assessments/{id}` | Returns a saved assessment, or **404**. Gaps are recomputed from the stored answers each time, not stored. |
+
+Each saved assessment records a `data_version`: a hash of `questions.yml` and `combined_priority.csv`. A stored score can therefore be traced to the data that produced it after either file is refreshed.
+
+**Example request:**
+
+```bash
+curl -X POST http://127.0.0.1:8000/assessments \
+  -H "Content-Type: application/json" \
+  -d '{"sector": "retail", "answers": {"mfa_email": true, "backups_offline": true, "network_segmentation": false}}'
+```
+
+**Response** (`201 Created`; 34 gaps, the first two shown):
+
+```json
+{
+  "id": 1,
+  "created_at": "2026-12-03T12:05:05Z",
+  "sector": "retail",
+  "score": 31.848830886351276,
+  "data_version": "q044064fa-pe9547c7e",
+  "gaps": [
+    {
+      "question_id": "network_segmentation",
+      "text": "Guest Wi-Fi and business Wi-Fi are on separate networks.",
+      "subcategory": "PR.IR-01",
+      "weight": 2.0368,
+      "subcategory_covered": false
+    },
+    {
+      "question_id": "vpn_remote",
+      "text": "Remote workers connect via VPN or a zero-trust access solution.",
+      "subcategory": "PR.IR-01",
+      "weight": 2.0368,
+      "subcategory_covered": false
+    }
+  ]
+}
+```
+
+`score` is the threat-weighted coverage from 0 to 100, the same headline as the app. `gaps` lists every unanswered or "no" question, highest `weight` (the Subcategory's `combined_score`) first. Because scoring is any-tick, `subcategory_covered` marks unticked questions whose Subcategory is already covered by another ticked question.
+
+`GET /assessments/1` returns the same body. `GET /assessments/42` returns `404 {"detail": "Assessment 42 not found"}`.
+
+### Run it
+
+From the repo root:
+
+```bash
+pip install -r requirements-api.txt -r requirements-dev.txt
+
+alembic upgrade head            # create or update the tables (the API doesn't create them)
+uvicorn api.main:app --reload
+```
+
+Interactive docs are at <http://127.0.0.1:8000/docs>. The database defaults to a local SQLite file, `sme_check.db` (gitignored); set `DATABASE_URL` to use another.
+
+![SME Check API interactive docs at /docs](docs/images/api-docs.jpg)
+
+### Test it
+
+```bash
+pytest tests_api -v
+```
+
+The API tests use an in-memory SQLite database per test. `tests_api/test_migrations.py` runs the real Alembic migrations and fails if they don't match the models. CI runs these as a separate job.
+
+### How I reviewed the AI's code
+
+The API was written with an AI coding assistant. I reviewed it as follows:
+
+- **Checked it reuses the real scoring.** I compared the API's score with `scoring.score_assessment` for no, some and all answers, and checked every gap weight against `combined_score` in the CSV. No weights were invented.
+- **Probed the error paths and transactions.** I confirmed 201, 404 and 422. Unknown question IDs were accepted at first, so I changed them to return 422 listing the bad IDs. Counting commits showed one per POST, and that rejected or failing requests save nothing.
+- **Fixed problems the review found.** SQLite drops time zones, so timestamps came back without UTC; I added a fix. A stored score could disagree with recomputed gaps after a data refresh; I added `data_version`. Creating tables at startup would clash with Alembic; I removed it.
+- **Didn't trust the generated migration.** Alembic wrote the timestamp default as SQLite-only text, so I replaced it with `func.now()`. I ran upgrade → downgrade → upgrade, and `alembic check` confirmed the schema matches the models.
+- **Deliberately broke the code to prove the tests catch it.** Reversing the gap sort made the sort test fail. Adding a model column without a migration made the migration test fail. Each time, I restored the code and the suite passed again.
 
 ---
 

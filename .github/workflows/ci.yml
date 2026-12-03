@@ -7,6 +7,7 @@ on:
 
 jobs:
   test:
+    name: App tests and formatting
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,12 +23,37 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt -r requirements-dev.txt
+          pip install -r requirements-dev.txt
 
       - name: Run tests
-        run: pytest -v
+        run: pytest -v tests
 
       - name: Check formatting
         # Run even if tests failed, so both problems show in one run.
         if: success() || failure()
-        run: black --check scoring.py ordering.py app.py tests/
+        run: black --check scoring.py ordering.py app.py tests/ api/ tests_api/ alembic/
+
+  api:
+    name: API tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-api.txt
+            requirements-dev.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-api.txt -r requirements-dev.txt
+
+      - name: Run API tests
+        # Includes test_migrations.py, which fails if a model changed
+        # without a matching Alembic migration.
+        run: pytest -v tests_api
